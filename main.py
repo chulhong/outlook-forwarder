@@ -12,15 +12,21 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 import auth
+import drive_api
 import gmail_api
+import oversized_handler
 import state_manager
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB Gmail API limit
 DEFAULT_ROOT = Path("eml_backup")
+# Gmail reserves "Inbox" as a system label; user labels cannot use that name.
+INBOX_FOLDER_LABEL_NAME = "Inbox_Mail"
 
 
 def _label_path_from_file(root: Path, file_path: Path) -> str:
-    """Compute Gmail label path from file's relative path (parent directories)."""
+    """Compute Gmail label path from file's relative path (parent directories).
+    Replaces folder segment 'Inbox' with INBOX_FOLDER_LABEL_NAME so the API accepts it.
+    """
     try:
         rel = file_path.resolve().relative_to(root.resolve())
     except ValueError:
@@ -28,7 +34,20 @@ def _label_path_from_file(root: Path, file_path: Path) -> str:
     parent = rel.parent
     if not parent.parts:
         return "Imported"
-    return "/".join(parent.parts)
+    parts = [
+        INBOX_FOLDER_LABEL_NAME if p and p.lower() == "inbox" else p
+        for p in parent.parts
+    ]
+    return "/".join(parts)
+
+
+def _is_under_inbox_folder(root: Path, file_path: Path) -> bool:
+    """True if the file lies under a folder named 'Inbox' (case-insensitive)."""
+    try:
+        rel = file_path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return any(p and p.lower() == "inbox" for p in rel.parent.parts)
 
 
 def run(
@@ -41,6 +60,8 @@ def run(
     """
     creds = auth.get_credentials()
     service = build("gmail", "v1", credentials=creds)
+    drive_service = None  # built on first oversized file
+    migration_folder_id = None
     success_set = state_manager.load_state()
 
     root = root.resolve()
@@ -65,8 +86,40 @@ def run(
             continue
 
         if file_path.stat().st_size > MAX_FILE_BYTES:
-            state_manager.log_error(abs_str, "File exceeds 25MB")
-            errors += 1
+            if dry_run:
+                print(f"[{i}/{total}] Would process (oversized, attachments→Drive): {path.relative_to(root)}")
+                done += 1
+                continue
+            # Lazy-init Drive service for oversized handling
+            if drive_service is None:
+                drive_service = build("drive", "v3", credentials=creds)
+                migration_folder_id = drive_api.get_or_create_migration_folder(drive_service)
+            # Try: strip attachments, upload to Drive, rebuild message with links
+            try:
+                raw_bytes = file_path.read_bytes()
+                new_raw = oversized_handler.process_oversized_eml(
+                    raw_bytes, drive_service, migration_folder_id
+                )
+                if new_raw is not None:
+                    label_path = _label_path_from_file(root, path)
+                    label_id = gmail_api.get_or_create_label(service, label_path)
+                    label_ids = [label_id]
+                    if _is_under_inbox_folder(root, path):
+                        label_ids = ["INBOX", label_id]
+                    gmail_api.insert_message_from_bytes(service, new_raw, label_ids)
+                    state_manager.save_success(abs_str)
+                    done += 1
+                    if i % 100 == 0 or done == 1:
+                        print(f"[{i}/{total}] Inserted (oversized, attachments→Drive): {path.relative_to(root)}")
+                else:
+                    state_manager.log_error(
+                        abs_str,
+                        "File exceeds 25MB and could not be processed (no attachments or still too large)",
+                    )
+                    errors += 1
+            except Exception as e:
+                state_manager.log_error(abs_str, "File exceeds 25MB: " + str(e))
+                errors += 1
             continue
 
         label_path = _label_path_from_file(root, path)
@@ -77,8 +130,11 @@ def run(
 
         try:
             label_id = gmail_api.get_or_create_label(service, label_path)
-            # Include INBOX so messages appear in Inbox; they also get the folder label
-            gmail_api.insert_message(service, abs_str, ["INBOX", label_id])
+            # Add INBOX label only when the file is under an "Inbox" folder
+            label_ids = [label_id]
+            if _is_under_inbox_folder(root, path):
+                label_ids = ["INBOX", label_id]
+            gmail_api.insert_message(service, abs_str, label_ids)
             state_manager.save_success(abs_str)
             done += 1
             if i % 100 == 0 or done == 1:

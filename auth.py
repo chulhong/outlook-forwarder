@@ -11,10 +11,11 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-# Scopes: insert messages and modify labels (no send)
+# Scopes: Gmail insert/modify + Drive for oversized EML attachments
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.insert",
     "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/drive.file",  # upload attachments for messages > 25MB
 ]
 
 CREDENTIALS_FILE = Path("credentials.json")

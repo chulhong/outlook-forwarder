@@ -4,11 +4,9 @@ Uses users.messages.insert (not send). Wraps API calls with exponential backoff.
 """
 
 import base64
-import email.utils
-import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
@@ -90,25 +88,6 @@ def _find_or_create_label(service: Resource, name: str) -> str:
     return created["id"]
 
 
-def _parse_date_from_eml(raw_bytes: bytes) -> Optional[int]:
-    """Parse Date header from RFC 2822 message; return milliseconds since epoch or None."""
-    try:
-        text = raw_bytes.decode("utf-8", errors="replace")
-    except Exception:
-        return None
-    match = re.search(r"^Date:\s*(.+)$", text, re.MULTILINE | re.IGNORECASE)
-    if not match:
-        return None
-    date_str = match.group(1).strip()
-    try:
-        tt = email.utils.parsedate_to_datetime(date_str)
-        if tt is None:
-            return None
-        return int(tt.timestamp() * 1000)
-    except (ValueError, TypeError):
-        return None
-
-
 def insert_message(
     service: Resource,
     eml_file_path: str,
@@ -118,7 +97,7 @@ def insert_message(
     Insert an .eml file into Gmail via users.messages.insert.
     Reads the file as binary (RFC 2822), base64url-encodes it, applies label_ids.
     Messages are inserted as READ (UNREAD is not in label_ids).
-    Optionally preserves original date via internalDate.
+    Uses internalDateSource='dateHeader' so Gmail shows the date from the EML Date header.
     """
     path = Path(eml_file_path)
     raw_bytes = path.read_bytes()
@@ -128,13 +107,34 @@ def insert_message(
         "raw": raw_b64,
         "labelIds": list(label_ids),
     }
-    internal_date = _parse_date_from_eml(raw_bytes)
-    if internal_date is not None:
-        body["internalDate"] = str(internal_date)
+    # internalDateSource='dateHeader' (in _insert_message_call) tells Gmail to use
+    # the Date header from the raw message for display/sort order
+    return _insert_message_call(service, body)
 
+
+def insert_message_from_bytes(
+    service: Resource,
+    raw_bytes: bytes,
+    label_ids: list[str],
+) -> dict[str, Any]:
+    """
+    Insert a raw RFC 2822 message (bytes) into Gmail.
+    Used for rebuilt messages (e.g. after stripping oversized attachments).
+    """
+    raw_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+    body: dict[str, Any] = {
+        "raw": raw_b64,
+        "labelIds": list(label_ids),
+    }
     return _insert_message_call(service, body)
 
 
 @_with_backoff
 def _insert_message_call(service: Resource, body: dict[str, Any]) -> dict[str, Any]:
-    return service.users().messages().insert(userId="me", body=body).execute()
+    # internalDateSource='dateHeader' makes Gmail use the Date header from the raw message
+    return (
+        service.users()
+        .messages()
+        .insert(userId="me", body=body, internalDateSource="dateHeader")
+        .execute()
+    )
