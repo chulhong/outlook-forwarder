@@ -19,13 +19,14 @@ import state_manager
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB Gmail API limit
 DEFAULT_ROOT = Path("eml_backup")
-# Gmail reserves "Inbox" as a system label; user labels cannot use that name.
+# Gmail reserves "Inbox" and "Sent" as system labels; user labels cannot use those names.
 INBOX_FOLDER_LABEL_NAME = "Inbox_Mail"
+SENT_FOLDER_LABEL_NAME = "Sent_Mail"
 
 
 def _label_path_from_file(root: Path, file_path: Path) -> str:
     """Compute Gmail label path from file's relative path (parent directories).
-    Replaces folder segment 'Inbox' with INBOX_FOLDER_LABEL_NAME so the API accepts it.
+    Replaces folder segment 'Inbox' with Inbox_Mail and 'Sent' with Sent_Mail so the API accepts it.
     """
     try:
         rel = file_path.resolve().relative_to(root.resolve())
@@ -34,10 +35,14 @@ def _label_path_from_file(root: Path, file_path: Path) -> str:
     parent = rel.parent
     if not parent.parts:
         return "Imported"
-    parts = [
-        INBOX_FOLDER_LABEL_NAME if p and p.lower() == "inbox" else p
-        for p in parent.parts
-    ]
+    parts = []
+    for p in parent.parts:
+        if p and p.lower() == "inbox":
+            parts.append(INBOX_FOLDER_LABEL_NAME)
+        elif p and p.lower() == "sent":
+            parts.append(SENT_FOLDER_LABEL_NAME)
+        else:
+            parts.append(p)
     return "/".join(parts)
 
 
@@ -48,6 +53,15 @@ def _is_under_inbox_folder(root: Path, file_path: Path) -> bool:
     except ValueError:
         return False
     return any(p and p.lower() == "inbox" for p in rel.parent.parts)
+
+
+def _is_under_sent_folder(root: Path, file_path: Path) -> bool:
+    """True if the file lies under a folder named 'Sent' (case-insensitive)."""
+    try:
+        rel = file_path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return any(p and p.lower() == "sent" for p in rel.parent.parts)
 
 
 def run(
@@ -106,6 +120,8 @@ def run(
                     label_ids = [label_id]
                     if _is_under_inbox_folder(root, path):
                         label_ids = ["INBOX", label_id]
+                    elif _is_under_sent_folder(root, path):
+                        label_ids = ["SENT", label_id]
                     gmail_api.insert_message_from_bytes(service, new_raw, label_ids)
                     state_manager.save_success(abs_str)
                     done += 1
@@ -130,10 +146,12 @@ def run(
 
         try:
             label_id = gmail_api.get_or_create_label(service, label_path)
-            # Add INBOX label only when the file is under an "Inbox" folder
+            # Add INBOX/SENT system label when the file is under an "Inbox" or "Sent" folder
             label_ids = [label_id]
             if _is_under_inbox_folder(root, path):
                 label_ids = ["INBOX", label_id]
+            elif _is_under_sent_folder(root, path):
+                label_ids = ["SENT", label_id]
             gmail_api.insert_message(service, abs_str, label_ids)
             state_manager.save_success(abs_str)
             done += 1
