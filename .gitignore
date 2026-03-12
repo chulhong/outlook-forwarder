@@ -1,0 +1,25 @@
+# OAuth and secrets
+credentials.json
+token.json
+
+# Migration state and logs (runtime)
+success_list.json
+error_log.txt
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
